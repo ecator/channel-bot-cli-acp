@@ -14,6 +14,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
+import av
 import mutagen
 from acp.schema import (
     AudioContentBlock,
@@ -370,7 +371,20 @@ def extract_audio_duration_ms(data: bytes, file_name: str = "") -> int:
     if amr_ms is not None:
         return amr_ms
 
-    # 2. 使用 mutagen 解析 MP3 / OGG / WAV / FLAC / M4A / AAC / WMA / OPUS 等格式
+    # 2. 使用 PyAV (av) 内存解析容器/音频流时长
+    with contextlib.suppress(Exception), av.open(io.BytesIO(data)) as container:
+        if container.streams.audio:
+            astream = container.streams.audio[0]
+            if astream.duration and astream.time_base:
+                dur_s = float(astream.duration * astream.time_base)
+                if dur_s > 0:
+                    return max(1000, round(dur_s * 1000))
+        if container.duration and container.duration > 0:
+            dur_s = float(container.duration) / av.time_base
+            if dur_s > 0:
+                return max(1000, round(dur_s * 1000))
+
+    # 3. 使用 mutagen 解析 MP3 / OGG / WAV / FLAC / M4A / AAC / WMA / OPUS 等格式
     with contextlib.suppress(Exception):
         audio = mutagen.File(io.BytesIO(data), filename=file_name or None)
         info = getattr(audio, "info", None)
@@ -378,7 +392,7 @@ def extract_audio_duration_ms(data: bytes, file_name: str = "") -> int:
         if isinstance(length, (int, float)) and length > 0:
             return max(1000, round(length * 1000))
 
-    # 3. 标准库 wave 解析 WAV
+    # 4. 标准库 wave 解析 WAV
     if data.startswith(b"RIFF") or (file_name and file_name.lower().endswith(".wav")):
         with contextlib.suppress(Exception), wave.open(io.BytesIO(data), "rb") as wf:
             rate = wf.getframerate()
@@ -386,12 +400,12 @@ def extract_audio_duration_ms(data: bytes, file_name: str = "") -> int:
             if rate > 0 and frames > 0:
                 return max(1000, round(frames / rate * 1000))
 
-    # 4. MP4/M4A mvhd Box 解析
+    # 5. MP4/M4A mvhd Box 解析
     dur_sec, _, _ = _parse_mp4_boxes(data)
     if dur_sec is not None and dur_sec > 0:
         return max(1000, round(dur_sec * 1000))
 
-    # 5. 根据字节大小合理估算兜底（按约 16KB/s 估算，范围 1s ~ 60s）
+    # 6. 根据字节大小合理估算兜底（按约 16KB/s 估算，范围 1s ~ 60s）
     estimated_ms = int(len(data) / 16000 * 1000)
     return max(1000, min(60000, estimated_ms))
 
@@ -434,47 +448,108 @@ def build_default_video_cover_png() -> bytes:
     )
 
 
+def _encode_video_frame_to_jpeg(frame: Any) -> bytes | None:
+    """使用 PyAV 在内存中将解码后的视频帧编码为 JPEG 字节流。"""
+    with contextlib.suppress(Exception):
+        out_buf = io.BytesIO()
+        with av.open(out_buf, mode="w", format="mjpeg") as out_container:
+            out_stream = out_container.add_stream("mjpeg", rate=1)
+            out_stream.width = frame.width
+            out_stream.height = frame.height
+            out_stream.pix_fmt = "yuvj420p"
+            reformatted = frame.reformat(format="yuvj420p")
+            for pkt in out_stream.encode(reformatted):
+                out_container.mux(pkt)
+            for pkt in out_stream.encode(None):
+                out_container.mux(pkt)
+        jpeg_bytes = out_buf.getvalue()
+        if jpeg_bytes:
+            return jpeg_bytes
+    return None
+
+
 def extract_video_metadata(data: bytes, file_name: str = "") -> dict[str, Any]:
-    """纯 Python 提取视频时长(秒)、宽高(px)与封面图字节，不依赖外部 ffmpeg。"""
+    """纯 Python 提取视频时长(秒)、宽高(px)与真实视频帧封面图字节，不依赖外部 ffmpeg 程序。"""
     duration_sec: float | None = None
     width: int | None = None
     height: int | None = None
     cover_bytes: bytes | None = None
     cover_mime: str = "image/png"
 
-    # 1. 通过 mutagen 读取时长与 MP4 内嵌封面 (covr)
-    with contextlib.suppress(Exception):
-        media = mutagen.File(io.BytesIO(data), filename=file_name or None)
-        info = getattr(media, "info", None)
-        if info is not None:
-            length = getattr(info, "length", 0.0)
-            if isinstance(length, (int, float)) and length > 0:
-                duration_sec = float(length)
-            w = getattr(info, "width", None)
-            h = getattr(info, "height", None)
+    # 1. 优先使用 PyAV (av) 内存解码视频流，提取真实时长、分辨率与视频画面帧封面
+    with contextlib.suppress(Exception), av.open(io.BytesIO(data)) as container:
+        if container.duration and container.duration > 0:
+            duration_sec = float(container.duration) / av.time_base
+
+        if container.streams.video:
+            vstream = container.streams.video[0]
+            if vstream.duration and vstream.time_base:
+                stream_dur = float(vstream.duration * vstream.time_base)
+                if stream_dur > 0:
+                    duration_sec = stream_dur
+
+            w = getattr(vstream.codec_context, "width", None)
+            h = getattr(vstream.codec_context, "height", None)
             if isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0:
                 width, height = w, h
 
-        tags = getattr(media, "tags", None)
-        if tags and "covr" in tags and tags["covr"]:
-            covr_item = tags["covr"][0]
-            raw_covr = bytes(covr_item)
-            if raw_covr:
-                cover_bytes = raw_covr
-                cover_mime = _detect_magic_mime(raw_covr) or "image/jpeg"
+            # 抽取约 0.5s~1.0s (或时长 10% 处) 的视频帧作为封面，避开片头黑场淡入帧
+            target_sec = (
+                min(1.0, max(0.5, duration_sec * 0.1))
+                if duration_sec and duration_sec > 0.5
+                else 0.0
+            )
+            target_frame = None
+            for idx, frame in enumerate(container.decode(vstream)):
+                target_frame = frame
+                if frame.width > 0 and frame.height > 0:
+                    width, height = frame.width, frame.height
+                pts_sec = (
+                    float(frame.pts * vstream.time_base)
+                    if frame.pts is not None and vstream.time_base
+                    else (idx / 30.0)
+                )
+                if pts_sec >= target_sec or idx >= 30:
+                    break
 
-    # 2. 通过纯 Python MP4 Box 解析器补充时长与视频轨道分辨率
-    box_dur, box_w, box_h = _parse_mp4_boxes(data)
-    if (
-        (duration_sec is None or duration_sec <= 0)
-        and box_dur is not None
-        and box_dur > 0
-    ):
-        duration_sec = box_dur
-    if (width is None or height is None) and box_w and box_h:
-        width, height = box_w, box_h
+            if target_frame is not None:
+                jpeg_bytes = _encode_video_frame_to_jpeg(target_frame)
+                if jpeg_bytes:
+                    cover_bytes = jpeg_bytes
+                    cover_mime = "image/jpeg"
 
-    # 3. 兜底时长与默认封面图
+    # 2. 通过 mutagen 补充读取时长与 MP4 内嵌封面标签 (covr)
+    if duration_sec is None or cover_bytes is None:
+        with contextlib.suppress(Exception):
+            media = mutagen.File(io.BytesIO(data), filename=file_name or None)
+            info = getattr(media, "info", None)
+            if (duration_sec is None or duration_sec <= 0) and info is not None:
+                length = getattr(info, "length", 0.0)
+                if isinstance(length, (int, float)) and length > 0:
+                    duration_sec = float(length)
+
+            if cover_bytes is None:
+                tags = getattr(media, "tags", None)
+                if tags and "covr" in tags and tags["covr"]:
+                    covr_item = tags["covr"][0]
+                    raw_covr = bytes(covr_item)
+                    if raw_covr:
+                        cover_bytes = raw_covr
+                        cover_mime = _detect_magic_mime(raw_covr) or "image/jpeg"
+
+    # 3. 通过纯 Python MP4 Box 解析器补充时长与视频轨道分辨率
+    if duration_sec is None or width is None or height is None:
+        box_dur, box_w, box_h = _parse_mp4_boxes(data)
+        if (
+            (duration_sec is None or duration_sec <= 0)
+            and box_dur is not None
+            and box_dur > 0
+        ):
+            duration_sec = box_dur
+        if (width is None or height is None) and box_w and box_h:
+            width, height = box_w, box_h
+
+    # 4. 兜底时长与默认封面图
     final_duration = (
         max(1, round(duration_sec))
         if duration_sec is not None and duration_sec > 0

@@ -153,3 +153,26 @@ def test_extract_audio_and_video_metadata_pure_python() -> None:
     assert meta["height"] == 720
     assert meta["cover_bytes"].startswith(b"\x89PNG\r\n\x1a\n")
     assert meta["cover_mime"] == "image/png"
+
+    # 4. 使用 PyAV 内存合成真实 H.264 MP4 视频，验证真实视频帧 JPEG 封面抽取与分辨率解析
+    import av
+
+    real_mp4_buf = io.BytesIO()
+    with av.open(real_mp4_buf, mode="w", format="mp4") as out_container:
+        vstream = out_container.add_stream("libx264", rate=10)
+        vstream.width = 320
+        vstream.height = 180
+        vstream.pix_fmt = "yuv420p"
+        for _ in range(20):  # 2 秒视频
+            frame = av.VideoFrame(320, 180, "rgb24")
+            for pkt in vstream.encode(frame.reformat(format="yuv420p")):
+                out_container.mux(pkt)
+        for pkt in vstream.encode(None):
+            out_container.mux(pkt)
+
+    real_meta = extract_video_metadata(real_mp4_buf.getvalue(), "real.mp4")
+    assert real_meta["duration"] == 2
+    assert real_meta["width"] == 320
+    assert real_meta["height"] == 180
+    assert real_meta["cover_mime"] == "image/jpeg"
+    assert real_meta["cover_bytes"].startswith(b"\xff\xd8\xff")
