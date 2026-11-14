@@ -159,7 +159,26 @@ class Reply:
         await self._webhook("sampleMarkdown", {"title": title or _first_line_title(text), "text": text})
 
     async def image(self, image_url: str) -> None:
-        await self._webhook("sampleImageMsg", {"photoURL": image_url})
+        from .send import _ensure_raw_media_id
+
+        await self._webhook("sampleImageMsg", {"photoURL": _ensure_raw_media_id(image_url)})
+
+    async def file(self, file_name: str, raw_media_id: str, file_type: str = "") -> None:
+        """发送文件消息（sampleFile）；Webhook 不支持 sampleFile，优先走主动发送接口。"""
+        import os
+        from .send import _ensure_raw_media_id, _extract_file_type
+
+        clean_name = os.path.basename(file_name or "") or "file"
+        resolved_type = _extract_file_type(clean_name, file_type)
+        param = {
+            "mediaId": _ensure_raw_media_id(raw_media_id),
+            "fileName": clean_name,
+            "fileType": resolved_type,
+        }
+        if self._proactive is not None:
+            await self._proactive(self.msg, "sampleFile", self._apply_outbound("sampleFile", param))
+            return
+        await self._webhook("sampleFile", param)
 
     async def download_url(self, download_code: str, msg_id: str) -> str:
         """换取消息附件下载地址（E9）。"""
@@ -167,7 +186,10 @@ class Reply:
         out = await http_json(
             "POST",
             f"{self.cfg.api_base}/v1.0/robot/messageFiles/download",
-            {"x-acs-dingtalk-access-token": token},
+            {
+                "Content-Type": "application/json",
+                "x-acs-dingtalk-access-token": token,
+            },
             {"downloadCode": download_code, "robotCode": self.cfg.client_id},
         )
         return out.get("downloadUrl", "")

@@ -8,12 +8,31 @@ API 形态与 dws 源码验证一致：
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from typing import List, Optional
 
 from .card import CardClient
 from .config import Config
 from .outbound.retry import RetryOptions, retry
+
+
+def _ensure_raw_media_id(media_id: str) -> str:
+    """确保钉钉媒体 ID 携带 @（或 $）前缀；若为公网 URL 则保持原样。"""
+    val = (media_id or "").strip()
+    if not val or val.startswith(("http://", "https://", "@", "$")):
+        return val
+    return f"@{val}"
+
+
+def _extract_file_type(file_name: str, file_type: str = "") -> str:
+    """提取不带前导点的文件扩展名（如 pdf, xlsx, docx, zip, txt），默认回退 file。"""
+    ft = (file_type or "").strip().lstrip(".").lower()
+    if ft:
+        return ft
+    _, ext = os.path.splitext(file_name or "")
+    ext = ext.lstrip(".").lower()
+    return ext or "file"
 
 
 @dataclass
@@ -95,21 +114,70 @@ class ProactiveSender:
     async def send_markdown(self, target: SendTarget, title: str, text: str) -> None:
         await self.send(target, "sampleMarkdown", {"title": title or _first_line_title(text), "text": text})
 
-    async def send_video(self, target: SendTarget, raw_video_media_id: str, raw_pic_media_id: str = "", duration_ms: int = 60000) -> None:
-        """视频消息（sampleVideo，对齐官方 connector sendVideoProactive）。mediaId 均为带 @ 的 RawMediaID。"""
-        await self.send(target, "sampleVideo", {
-            "duration": str(duration_ms),
-            "videoMediaId": raw_video_media_id,
-            "videoType": "mp4",
-            "picMediaId": raw_pic_media_id,
-        })
+    async def send_file(
+        self,
+        target: SendTarget,
+        file_name: str,
+        raw_media_id: str,
+        file_type: str = "",
+    ) -> None:
+        """文件消息（sampleFile，对齐官方 connector sendFileProactive）。"""
+        clean_name = os.path.basename(file_name or "") or "file"
+        resolved_type = _extract_file_type(clean_name, file_type)
+        await self.send(
+            target,
+            "sampleFile",
+            {
+                "mediaId": _ensure_raw_media_id(raw_media_id),
+                "fileName": clean_name,
+                "fileType": resolved_type,
+            },
+        )
+
+    async def send_video(
+        self,
+        target: SendTarget,
+        raw_video_media_id: str,
+        raw_pic_media_id: str = "",
+        duration: int = 10,
+        *,
+        video_type: str = "mp4",
+        width: int | None = None,
+        height: int | None = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        """视频消息（sampleVideo）。duration 单位为秒，mediaId 均为带 @ 或 $ 的 RawMediaID。"""
+        if duration_ms is not None and duration == 10:
+            dur_sec = max(1, round(duration_ms / 1000)) if duration_ms >= 1000 else max(1, int(duration_ms))
+        else:
+            dur_sec = max(1, int(duration)) if duration and duration > 0 else 10
+        vtype = (video_type or "mp4").strip().lstrip(".").lower() or "mp4"
+        param: dict[str, str] = {
+            "duration": str(dur_sec),
+            "videoMediaId": _ensure_raw_media_id(raw_video_media_id),
+            "videoType": vtype,
+            "picMediaId": _ensure_raw_media_id(raw_pic_media_id) if raw_pic_media_id else "",
+        }
+        if width and width > 0:
+            param["width"] = str(int(width))
+        if height and height > 0:
+            param["height"] = str(int(height))
+        await self.send(target, "sampleVideo", param)
 
     async def send_audio(self, target: SendTarget, raw_media_id: str, duration_ms: int = 60000) -> None:
         """音频消息（sampleAudio，对齐官方 connector sendAudioProactive）。"""
-        await self.send(target, "sampleAudio", {"mediaId": raw_media_id, "duration": str(duration_ms)})
+        await self.send(
+            target,
+            "sampleAudio",
+            {"mediaId": _ensure_raw_media_id(raw_media_id), "duration": str(duration_ms)},
+        )
 
     async def send_image(self, target: SendTarget, image_url: str) -> None:
-        await self.send(target, "sampleImageMsg", {"photoURL": image_url})
+        await self.send(
+            target,
+            "sampleImageMsg",
+            {"photoURL": _ensure_raw_media_id(image_url)},
+        )
 
 
 def _first_line_title(text: str) -> str:

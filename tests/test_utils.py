@@ -15,6 +15,8 @@ from acp.schema import (
 
 from channel_bot_cli_acp.utils import (
     create_media_from_bytes,
+    extract_audio_duration_ms,
+    extract_video_metadata,
     format_iso_time,
     guess_mime_type,
     normalize_prompt_blocks,
@@ -108,3 +110,46 @@ def test_normalize_prompt_blocks() -> None:
     assert isinstance(blocks[1], TextContentBlock)
     assert blocks[1].text == "你好"
     assert blocks[2] is img
+
+
+def test_extract_audio_and_video_metadata_pure_python() -> None:
+    import io
+    import struct
+    import wave
+
+    # 1. 纯 Python 解析 2.5 秒 WAV 音频时长 (2500 ms)
+    wav_buf = io.BytesIO()
+    with wave.open(wav_buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(8000)
+        wf.writeframes(b"\x00\x00" * 20000)  # 20000 / 8000 = 2.5s
+    assert extract_audio_duration_ms(wav_buf.getvalue(), "test.wav") == 2500
+
+    # 2. 纯 Python 解析 60 帧 AMR-NB 语音时长 (60 * 20ms = 1200 ms)
+    amr_frame = bytes([0x04]) + b"\x00" * 12  # ft=0 -> 13 bytes per frame
+    amr_bytes = b"#!AMR\n" + amr_frame * 60
+    assert extract_audio_duration_ms(amr_bytes, "voice.amr") == 1200
+
+    # 3. 纯 Python 解析 MP4 (moov -> mvhd & tkhd) 视频时长(12s)与分辨率(1280x720)
+    mvhd_payload = (
+        struct.pack(">B3sII", 0, b"\x00\x00\x00", 0, 0)
+        + struct.pack(">II", 1000, 12000)
+        + b"\x00" * 80
+    )
+    mvhd_box = struct.pack(">I4s", 8 + len(mvhd_payload), b"mvhd") + mvhd_payload
+
+    tkhd_payload = b"\x00" * 76 + struct.pack(">II", 1280 << 16, 720 << 16)
+    tkhd_box = struct.pack(">I4s", 8 + len(tkhd_payload), b"tkhd") + tkhd_payload
+    trak_box = struct.pack(">I4s", 8 + len(tkhd_box), b"trak") + tkhd_box
+
+    moov_payload = mvhd_box + trak_box
+    moov_box = struct.pack(">I4s", 8 + len(moov_payload), b"moov") + moov_payload
+    mp4_bytes = b"\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom" + moov_box
+
+    meta = extract_video_metadata(mp4_bytes, "demo.mp4")
+    assert meta["duration"] == 12
+    assert meta["width"] == 1280
+    assert meta["height"] == 720
+    assert meta["cover_bytes"].startswith(b"\x89PNG\r\n\x1a\n")
+    assert meta["cover_mime"] == "image/png"

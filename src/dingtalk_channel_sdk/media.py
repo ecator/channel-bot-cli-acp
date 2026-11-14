@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import mimetypes
+import os
 import time
 import urllib.parse
 import urllib.request
@@ -33,19 +35,24 @@ class OapiClient:
         return self._token
 
     async def upload_media(self, media_type: str, filename: str, data: bytes, content_type: str = "") -> dict:
-        """上传媒体文件，返回 {"mediaId": ...}（去前导 @）。
+        """上传媒体文件，返回包含 mediaId（去前导 @）与 rawMediaId（带前导 @）的字典。
 
         media_type: image | file | video | voice
         """
         token = await to_thread(self._get_token)
+        clean_filename = os.path.basename(filename or "file").replace('"', "_")
         if not content_type:
-            content_type = "image/jpeg" if media_type == "image" else "application/octet-stream"
+            guessed_type, _ = mimetypes.guess_type(clean_filename)
+            if guessed_type:
+                content_type = guessed_type
+            else:
+                content_type = "image/jpeg" if media_type == "image" else "application/octet-stream"
 
         boundary = "----DingTalkChannelSDK" + format(time.time_ns() % 10**12, "012d")
         body = b"".join(
             [
                 f"--{boundary}\r\n".encode(),
-                f'Content-Disposition: form-data; name="media"; filename="{filename}"\r\n'.encode(),
+                f'Content-Disposition: form-data; name="media"; filename="{clean_filename}"\r\n'.encode(),
                 f"Content-Type: {content_type}\r\n\r\n".encode(),
                 data,
                 f"\r\n--{boundary}--\r\n".encode(),
@@ -68,15 +75,18 @@ class OapiClient:
         out = await to_thread(_do_upload)
         if out.get("errcode") not in (0, None):
             raise RuntimeError(f"media/upload: errcode={out.get('errcode')} {out.get('errmsg', '')}")
-        media_id = out.get("media_id") or ""
-        if not media_id:
+        raw_media_id = out.get("media_id") or ""
+        if not raw_media_id:
             raise RuntimeError("media/upload: no media_id in response")
-        if media_id.startswith("@"):
-            media_id = media_id[1:]
-        # AI 卡片内嵌必须用完整 URL（openclaw connector 新版 media.ts 实证），裸 mediaId 不渲染
+        clean_media_id = raw_media_id[1:] if raw_media_id.startswith("@") else raw_media_id
+        normalized_raw_id = (
+            raw_media_id if raw_media_id.startswith(("@", "$")) else f"@{raw_media_id}"
+        )
+        # AI 卡片内嵌图片需用完整 URL；独立消息发送（sampleFile/sampleImageMsg/sampleAudio/sampleVideo）需用带 @ 的 rawMediaId
         return {
-            "mediaId": media_id,
+            "mediaId": clean_media_id,
+            "rawMediaId": normalized_raw_id,
             "type": out.get("type"),
             "createdAt": out.get("created_at"),
-            "downloadUrl": f"https://down.dingtalk.com/media/{media_id}",
+            "downloadUrl": f"https://down.dingtalk.com/media/{clean_media_id}",
         }

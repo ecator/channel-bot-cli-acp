@@ -22,12 +22,42 @@ from dingtalk_channel_sdk.httpx import http_json
 
 from ..agent import AgentSessionManager
 from ..config import Config
-from ..utils import create_media_from_bytes
+from ..utils import (
+    create_media_from_bytes,
+    extract_audio_duration_ms,
+    extract_video_metadata,
+)
 from .base import BaseBotChannel
 
 logger = logging.getLogger(__name__)
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
+AUDIO_EXTENSIONS = {
+    ".ogg",
+    ".amr",
+    ".mp3",
+    ".wav",
+    ".m4a",
+    ".aac",
+    ".flac",
+    ".opus",
+    ".wma",
+}
+
+
+def _extract_raw_media_id(upload_res: Any) -> str:
+    """从 upload_media 返回结果中提取带 @ 或 $ 前缀的原始 mediaId。"""
+    raw = (
+        (upload_res.get("rawMediaId") or upload_res.get("mediaId", ""))
+        if isinstance(upload_res, dict)
+        else (
+            getattr(upload_res, "rawMediaId", "") or getattr(upload_res, "mediaId", "")
+        )
+    )
+    if raw and not raw.startswith(("@", "$")):
+        return f"@{raw}"
+    return raw
 
 
 def _first_line_title(text: str) -> str:
@@ -412,41 +442,85 @@ class DingTalkBotChannel(BaseBotChannel):
                     data=file_bytes,
                     content_type=content_type or "image/jpeg",
                 )
-                media_id = (
-                    upload_res.get("mediaId", "")
-                    if isinstance(upload_res, dict)
-                    else getattr(upload_res, "mediaId", "")
-                )
+                media_id = _extract_raw_media_id(upload_res)
                 download_url = (
                     upload_res.get("downloadUrl", "")
                     if isinstance(upload_res, dict)
                     else getattr(upload_res, "downloadUrl", "")
                 )
-                if media_id:
-                    photo_ref = media_id if media_id.startswith("@") else f"@{media_id}"
-                else:
-                    photo_ref = download_url
+                photo_ref = media_id or download_url
                 res = await self.channel.send_image(target, photo_ref)
                 results.append(
                     res or {"status": "ok", "type": "image", "file": file_name}
                 )
+            elif ext in VIDEO_EXTENSIONS:
+                logger.info("正在上传视频并发送至 %s: %s", chat_id, file_name)
+                content_type, _ = mimetypes.guess_type(file_name)
+                meta = extract_video_metadata(file_bytes, file_name)
+                video_upload_res = await self.channel.oapi.upload_media(
+                    media_type="video",
+                    filename=file_name,
+                    data=file_bytes,
+                    content_type=content_type or "video/mp4",
+                )
+                video_media_id = _extract_raw_media_id(video_upload_res)
+
+                cover_ext = ".jpg" if meta["cover_mime"] == "image/jpeg" else ".png"
+                pic_upload_res = await self.channel.oapi.upload_media(
+                    media_type="image",
+                    filename=f"cover{cover_ext}",
+                    data=meta["cover_bytes"],
+                    content_type=meta["cover_mime"],
+                )
+                pic_media_id = _extract_raw_media_id(pic_upload_res)
+
+                res = await self.channel.send_video(
+                    target,
+                    raw_video_media_id=video_media_id,
+                    raw_pic_media_id=pic_media_id,
+                    duration=meta["duration"],
+                    video_type="mp4",
+                    width=meta.get("width"),
+                    height=meta.get("height"),
+                )
+                results.append(
+                    res or {"status": "ok", "type": "video", "file": file_name}
+                )
+            elif ext in AUDIO_EXTENSIONS:
+                logger.info("正在上传音频并发送至 %s: %s", chat_id, file_name)
+                content_type, _ = mimetypes.guess_type(file_name)
+                duration_ms = extract_audio_duration_ms(file_bytes, file_name)
+                audio_upload_res = await self.channel.oapi.upload_media(
+                    media_type="voice",
+                    filename=file_name,
+                    data=file_bytes,
+                    content_type=content_type or "audio/amr",
+                )
+                raw_media_id = _extract_raw_media_id(audio_upload_res)
+                res = await self.channel.send_audio(
+                    target,
+                    raw_media_id=raw_media_id,
+                    duration_ms=duration_ms,
+                )
+                results.append(
+                    res or {"status": "ok", "type": "audio", "file": file_name}
+                )
             else:
-                logger.info("正在上传附件并以链接形式发送至 %s: %s", chat_id, file_name)
+                logger.info("正在上传附件并发送至 %s: %s", chat_id, file_name)
+                content_type, _ = mimetypes.guess_type(file_name)
                 upload_res = await self.channel.oapi.upload_media(
                     media_type="file",
                     filename=file_name,
                     data=file_bytes,
+                    content_type=content_type or "application/octet-stream",
                 )
-                download_url = (
-                    upload_res.get("downloadUrl", "")
-                    if isinstance(upload_res, dict)
-                    else getattr(upload_res, "downloadUrl", "")
-                )
-                md_link = f"📎 **文件**：[{file_name}]({download_url}) ({len(file_bytes)} 字节)"
-                res = await self.channel.send_markdown(
+                raw_media_id = _extract_raw_media_id(upload_res)
+                file_type = ext.lstrip(".") if ext else "file"
+                res = await self.channel.send_file(
                     target,
-                    title=file_name,
-                    text=md_link,
+                    file_name=file_name,
+                    raw_media_id=raw_media_id,
+                    file_type=file_type,
                 )
                 results.append(
                     res or {"status": "ok", "type": "file", "file": file_name}

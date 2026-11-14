@@ -231,8 +231,37 @@ class DingTalkChannel:
     async def send_image(self, target: SendTarget, image_url: str) -> None:
         await self.sender.send_image(target, image_url)
 
-    async def send_video(self, target: SendTarget, raw_video_media_id: str, raw_pic_media_id: str = "", duration_ms: int = 60000) -> None:
-        await self.sender.send_video(target, raw_video_media_id, raw_pic_media_id, duration_ms)
+    async def send_file(
+        self,
+        target: SendTarget,
+        file_name: str,
+        raw_media_id: str,
+        file_type: str = "",
+    ) -> None:
+        await self.sender.send_file(target, file_name, raw_media_id, file_type)
+
+    async def send_video(
+        self,
+        target: SendTarget,
+        raw_video_media_id: str,
+        raw_pic_media_id: str = "",
+        duration: int = 10,
+        *,
+        video_type: str = "mp4",
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        duration_ms: Optional[int] = None,
+    ) -> None:
+        await self.sender.send_video(
+            target,
+            raw_video_media_id,
+            raw_pic_media_id,
+            duration,
+            video_type=video_type,
+            width=width,
+            height=height,
+            duration_ms=duration_ms,
+        )
 
     async def send_audio(self, target: SendTarget, raw_media_id: str, duration_ms: int = 60000) -> None:
         await self.sender.send_audio(target, raw_media_id, duration_ms)

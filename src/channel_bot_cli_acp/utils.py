@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import logging
 import mimetypes
+import struct
+import wave
+import zlib
 from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
+import mutagen
 from acp.schema import (
     AudioContentBlock,
     BlobResourceContents,
@@ -265,3 +271,223 @@ def normalize_prompt_blocks(prompt_input: Any) -> list[ContentBlock]:
         return blocks
 
     return [TextContentBlock(text=str(prompt_input))]
+
+
+_AMR_NB_FRAME_SIZES = (13, 14, 16, 18, 20, 21, 27, 32, 6, 7, 6, 6, 1, 1, 1, 1)
+_AMR_WB_FRAME_SIZES = (18, 24, 33, 37, 41, 47, 51, 59, 61, 6, 1, 1, 1, 1, 1, 1)
+
+
+def _parse_amr_duration_ms(data: bytes) -> int | None:
+    """纯 Python 解析 AMR-NB / AMR-WB 语音文件的毫秒时长（每帧固定 20ms）。"""
+    if data.startswith(b"#!AMR\n"):
+        pos = 6
+        sizes = _AMR_NB_FRAME_SIZES
+    elif data.startswith(b"#!AMR-WB\n"):
+        pos = 9
+        sizes = _AMR_WB_FRAME_SIZES
+    else:
+        return None
+
+    frames = 0
+    total_len = len(data)
+    while pos < total_len:
+        ft = (data[pos] >> 3) & 0x0F
+        step = sizes[ft]
+        if step <= 0 or pos + step > total_len:
+            break
+        pos += step
+        frames += 1
+
+    return max(1000, frames * 20) if frames > 0 else None
+
+
+def _parse_mp4_boxes(data: bytes) -> tuple[float | None, int | None, int | None]:
+    """纯 Python 解析 ISO BMFF (MP4/MOV/M4A) 的 mvhd 时长(秒)与 tkhd 视频宽高(px)。"""
+    duration_sec: float | None = None
+    width: int | None = None
+    height: int | None = None
+    container_types = {b"moov", b"trak", b"mdia"}
+
+    def _walk(start: int, end: int) -> None:
+        nonlocal duration_sec, width, height
+        offset = start
+        while offset + 8 <= end:
+            size, box_type = struct.unpack(">I4s", data[offset : offset + 8])
+            hdr_len = 8
+            if size == 1:
+                if offset + 16 > end:
+                    break
+                size = struct.unpack(">Q", data[offset + 8 : offset + 16])[0]
+                hdr_len = 16
+            elif size == 0:
+                size = end - offset
+
+            if size < hdr_len or offset + size > end:
+                break
+
+            payload_start = offset + hdr_len
+            payload_end = offset + size
+            payload = data[payload_start:payload_end]
+
+            if box_type in container_types:
+                _walk(payload_start, payload_end)
+            elif box_type == b"mvhd" and len(payload) >= 20:
+                version = payload[0]
+                if version == 0 and len(payload) >= 20:
+                    timescale, dur = struct.unpack(">II", payload[12:20])
+                    if timescale > 0 and dur > 0 and dur != 0xFFFFFFFF:
+                        duration_sec = dur / timescale
+                elif version == 1 and len(payload) >= 32:
+                    timescale, dur = struct.unpack(">IQ", payload[20:32])
+                    if timescale > 0 and dur > 0 and dur != 0xFFFFFFFFFFFFFFFF:
+                        duration_sec = dur / timescale
+            elif box_type == b"tkhd" and len(payload) >= 84:
+                version = payload[0]
+                if version == 0 and len(payload) >= 84:
+                    w_fixed, h_fixed = struct.unpack(">II", payload[76:84])
+                elif version == 1 and len(payload) >= 96:
+                    w_fixed, h_fixed = struct.unpack(">II", payload[88:96])
+                else:
+                    w_fixed, h_fixed = 0, 0
+                w, h = w_fixed >> 16, h_fixed >> 16
+                if w > 0 and h > 0:
+                    width, height = w, h
+
+            offset += size
+
+    with contextlib.suppress(Exception):
+        _walk(0, len(data))
+    return duration_sec, width, height
+
+
+def extract_audio_duration_ms(data: bytes, file_name: str = "") -> int:
+    """纯 Python 提取音频文件时长（毫秒），不依赖外部 ffmpeg。"""
+    if not data:
+        return 1000
+
+    # 1. 优先尝试 AMR 帧精确解析
+    amr_ms = _parse_amr_duration_ms(data)
+    if amr_ms is not None:
+        return amr_ms
+
+    # 2. 使用 mutagen 解析 MP3 / OGG / WAV / FLAC / M4A / AAC / WMA / OPUS 等格式
+    with contextlib.suppress(Exception):
+        audio = mutagen.File(io.BytesIO(data), filename=file_name or None)
+        info = getattr(audio, "info", None)
+        length = getattr(info, "length", 0.0) if info is not None else 0.0
+        if isinstance(length, (int, float)) and length > 0:
+            return max(1000, round(length * 1000))
+
+    # 3. 标准库 wave 解析 WAV
+    if data.startswith(b"RIFF") or (file_name and file_name.lower().endswith(".wav")):
+        with contextlib.suppress(Exception), wave.open(io.BytesIO(data), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.getnframes()
+            if rate > 0 and frames > 0:
+                return max(1000, round(frames / rate * 1000))
+
+    # 4. MP4/M4A mvhd Box 解析
+    dur_sec, _, _ = _parse_mp4_boxes(data)
+    if dur_sec is not None and dur_sec > 0:
+        return max(1000, round(dur_sec * 1000))
+
+    # 5. 根据字节大小合理估算兜底（按约 16KB/s 估算，范围 1s ~ 60s）
+    estimated_ms = int(len(data) / 16000 * 1000)
+    return max(1000, min(60000, estimated_ms))
+
+
+def build_default_video_cover_png() -> bytes:
+    """纯 Python (zlib + struct) 生成带居中播放图标的 16:9 视频默认封面 PNG。"""
+    w, h = 160, 90
+    cx, cy = w // 2, h // 2
+    rows: list[bytes] = []
+    for y in range(h):
+        row = bytearray([0])  # PNG filter type 0 (None)
+        for x in range(w):
+            dx, dy = x - cx, y - cy
+            in_circle = (dx * dx + dy * dy) <= 22 * 22
+            in_triangle = (-6 <= dx <= 10) and (abs(dy) <= (10 - dx) * 0.65)
+            if in_triangle:
+                row.extend((255, 255, 255))
+            elif in_circle:
+                row.extend((55, 115, 245))
+            else:
+                row.extend((30, 34, 42))
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def _chunk(ctype: bytes, chunk_data: bytes) -> bytes:
+        crc = zlib.crc32(ctype + chunk_data) & 0xFFFFFFFF
+        return (
+            struct.pack(">I", len(chunk_data))
+            + ctype
+            + chunk_data
+            + struct.pack(">I", crc)
+        )
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw, 9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+def extract_video_metadata(data: bytes, file_name: str = "") -> dict[str, Any]:
+    """纯 Python 提取视频时长(秒)、宽高(px)与封面图字节，不依赖外部 ffmpeg。"""
+    duration_sec: float | None = None
+    width: int | None = None
+    height: int | None = None
+    cover_bytes: bytes | None = None
+    cover_mime: str = "image/png"
+
+    # 1. 通过 mutagen 读取时长与 MP4 内嵌封面 (covr)
+    with contextlib.suppress(Exception):
+        media = mutagen.File(io.BytesIO(data), filename=file_name or None)
+        info = getattr(media, "info", None)
+        if info is not None:
+            length = getattr(info, "length", 0.0)
+            if isinstance(length, (int, float)) and length > 0:
+                duration_sec = float(length)
+            w = getattr(info, "width", None)
+            h = getattr(info, "height", None)
+            if isinstance(w, int) and w > 0 and isinstance(h, int) and h > 0:
+                width, height = w, h
+
+        tags = getattr(media, "tags", None)
+        if tags and "covr" in tags and tags["covr"]:
+            covr_item = tags["covr"][0]
+            raw_covr = bytes(covr_item)
+            if raw_covr:
+                cover_bytes = raw_covr
+                cover_mime = _detect_magic_mime(raw_covr) or "image/jpeg"
+
+    # 2. 通过纯 Python MP4 Box 解析器补充时长与视频轨道分辨率
+    box_dur, box_w, box_h = _parse_mp4_boxes(data)
+    if (
+        (duration_sec is None or duration_sec <= 0)
+        and box_dur is not None
+        and box_dur > 0
+    ):
+        duration_sec = box_dur
+    if (width is None or height is None) and box_w and box_h:
+        width, height = box_w, box_h
+
+    # 3. 兜底时长与默认封面图
+    final_duration = (
+        max(1, round(duration_sec))
+        if duration_sec is not None and duration_sec > 0
+        else max(1, min(600, int(len(data) / (256 * 1024)) or 5))
+    )
+    if not cover_bytes:
+        cover_bytes = build_default_video_cover_png()
+        cover_mime = "image/png"
+
+    return {
+        "duration": final_duration,
+        "width": width,
+        "height": height,
+        "cover_bytes": cover_bytes,
+        "cover_mime": cover_mime,
+    }
