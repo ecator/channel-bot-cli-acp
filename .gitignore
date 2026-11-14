@@ -5,6 +5,7 @@ build/
 dist/
 wheels/
 *.egg-info
+.pytest_cache/
 
 # Virtual environments
 .venv
@@ -13,3 +14,6 @@ wheels/
 .env
 test*.py
 !test_*.py
+
+# Ruff
+.ruff_cache/
