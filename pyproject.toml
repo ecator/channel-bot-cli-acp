@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [{ name = "Martin", email = "qule520@126.com" }]
 requires-python = ">=3.14"
 dependencies = [
-    "agent-client-protocol>=1.0.0",
+    "agent-client-protocol>=1.1.0",
     "av>=19.0.2",
     "lark-channel-sdk>=1.4.0",
     "lark-oapi>=1.7.3",

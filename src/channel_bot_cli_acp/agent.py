@@ -21,8 +21,6 @@ from acp import (
     PROTOCOL_VERSION,
     Agent,
     Client,
-    ConnectMcpResponse,
-    DisconnectMcpResponse,
     RequestError,
     spawn_agent_process,
 )
@@ -30,6 +28,7 @@ from acp.core import ClientSideConnection
 from acp.schema import (
     AgentMessageChunk,
     AllowedOutcome,
+    AuthAccount,
     ClientCapabilities,
     CreateElicitationResponse,
     CreateTerminalResponse,
@@ -41,6 +40,7 @@ from acp.schema import (
     FileSystemCapabilities,
     Implementation,
     KillTerminalResponse,
+    MessageMcpResponse,
     PermissionOption,
     ReadTextFileResponse,
     ReleaseTerminalResponse,
@@ -175,35 +175,27 @@ class AcpBridgeClient(Client):
         """当与对端 ACP Agent 建立连接时保存引用。"""
         self._agent_conn = conn
 
-    async def connect_mcp(self, server_id: str, **kwargs: Any) -> ConnectMcpResponse:
-        """处理 ACP Agent 发起的客户端托管 MCP 连接请求。"""
-        raise RequestError.method_not_found("mcp/connect")
-
-    async def disconnect_mcp(
-        self, connection_id: str, **kwargs: Any
-    ) -> DisconnectMcpResponse:
-        """处理 ACP Agent 发起的客户端托管 MCP 断开请求。"""
-        raise RequestError.method_not_found("mcp/disconnect")
-
     async def mcp_message(
         self,
-        connection_id: str,
+        server_id: str,
+        request_id: str,
         method: str,
         params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
         **kwargs: Any,
-    ) -> Any:
+    ) -> MessageMcpResponse:
         """处理 ACP Agent 发起的客户端托管 MCP 消息请求。"""
         raise RequestError.method_not_found("mcp/message")
 
-    async def notify_mcp(
+    async def auth_status_update(
         self,
-        connection_id: str,
-        method: str,
-        params: dict[str, Any] | None = None,
+        state: str,
+        accounts: list[AuthAccount] | None = None,
         **kwargs: Any,
     ) -> None:
-        """处理 ACP Agent 发送的客户端托管 MCP 通知。"""
-        logger.debug("忽略未启用的 ACP MCP 通知: %s (%s)", method, connection_id)
+        """处理 ACP Agent 发送的认证状态变更通知。"""
+        logger.debug("忽略未启用的 ACP 认证状态通知: %s", state)
 
     def register_turn_queue(
         self, session_id: str, queue: asyncio.Queue[str | None]
